@@ -1,0 +1,17 @@
+{
+  "$comment": "Managed automatically when syncing with upstream. Do not edit by hand.",
+  "schema_version": 1,
+  "onboarding_type": "copied",
+  "action_type": "node",
+  "upstream": {
+    "repository": "aws-actions/aws-cloudformation-github-deploy",
+    "synced_tag": "v2.2.0",
+    "synced_commit": "81e3b03d2266bcb76c4bcc37a7d71d9cb67838bb",
+    "archived": false
+  },
+  "build": {
+    "package_manager": "npm@11.19.1",
+    "node_version": "24",
+    "script": "all"
+  }
+}
