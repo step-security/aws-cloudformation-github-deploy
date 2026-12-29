@@ -509,10 +509,16 @@ export class EventPollerImpl implements EventPoller {
     try {
       let allEvents: StackEvent[] = []
       let nextToken: string | undefined
-      let hitSeenEvent = false
+      let reachedKnownEvents = false
+      // Same window filterNewEvents() applies below
+      const oldestRelevant = new Date(
+        this.deploymentStartTime.getTime() - 30000
+      )
 
-      // Paginate, but stop early when we hit an event we've already seen
-      // (API returns newest-first, so older = already processed)
+      // Paginate, but stop early when we hit an event we've already seen or
+      // one from before this deployment (API returns newest-first, so
+      // everything after it is older still). Without the time check the first
+      // poll, which has seen nothing yet, pages through the whole stack history.
       do {
         const command = new DescribeEventsCommand({
           StackName: this.stackName,
@@ -524,14 +530,17 @@ export class EventPollerImpl implements EventPoller {
 
         for (const event of pageEvents) {
           const eventId = event.EventId || this.createEventId(event)
-          if (this.seenEventIds.has(eventId)) {
-            hitSeenEvent = true
+          if (
+            this.seenEventIds.has(eventId) ||
+            (event.Timestamp && event.Timestamp < oldestRelevant)
+          ) {
+            reachedKnownEvents = true
             break
           }
           allEvents.push(event)
         }
 
-        nextToken = hitSeenEvent ? undefined : response.NextToken
+        nextToken = reachedKnownEvents ? undefined : response.NextToken
       } while (nextToken)
 
       // Filter for deployment time window
@@ -848,6 +857,8 @@ export class EventMonitorImpl implements EventMonitor {
   private errorCount = 0
   private startTime?: Date
   private summaryDisplayed = false
+  // A zero event count only means "no changes" if the last poll could read events
+  private lastPollFailed = false
 
   constructor(config: EventMonitorConfig) {
     this.config = config
@@ -883,6 +894,7 @@ export class EventMonitorImpl implements EventMonitor {
     this.eventCount = 0
     this.errorCount = 0
     this.summaryDisplayed = false
+    this.lastPollFailed = false
 
     core.info(`Starting event monitoring for stack: ${this.config.stackName}`)
 
@@ -959,6 +971,7 @@ export class EventMonitorImpl implements EventMonitor {
       try {
         // Poll for new events
         const newEvents = await this.poller.pollEvents()
+        this.lastPollFailed = false
 
         if (newEvents.length > 0) {
           // Display events immediately to meet 5-second requirement
@@ -1003,6 +1016,7 @@ export class EventMonitorImpl implements EventMonitor {
         }
       } catch (error) {
         consecutiveErrors++
+        this.lastPollFailed = true
 
         // Handle polling errors gracefully with progressive backoff
         // CloudFormation throttling uses error.name === 'Throttling'
@@ -1065,6 +1079,10 @@ export class EventMonitorImpl implements EventMonitor {
     if (consecutiveErrors >= maxConsecutiveErrors) {
       core.warning(
         'Event streaming stopped due to consecutive errors. Deployment continues normally.'
+      )
+    } else if (this.eventCount === 0 && this.lastPollFailed) {
+      core.warning(
+        'Stack events could not be read, so this log does not show whether changes were applied. Check the stack status in CloudFormation.'
       )
     } else if (this.eventCount === 0) {
       core.info('✅ No deployment events - stack is already up to date')
@@ -1145,7 +1163,7 @@ export class EventMonitorImpl implements EventMonitor {
       if (this.errorCount > 0) {
         finalStatus = 'DEPLOYMENT_FAILED'
       } else if (this.eventCount === 0) {
-        finalStatus = 'NO_CHANGES'
+        finalStatus = this.lastPollFailed ? 'EVENTS_UNAVAILABLE' : 'NO_CHANGES'
       }
 
       const summary = (
