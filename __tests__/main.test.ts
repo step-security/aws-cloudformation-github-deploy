@@ -11,12 +11,16 @@ import {
   DescribeChangeSetCommand,
   DeleteChangeSetCommand,
   ExecuteChangeSetCommand,
-  DescribeStacksCommand
+  DescribeStacksCommand,
+  DeleteStackCommand,
+  SetStackPolicyCommand,
+  GetTemplateSummaryCommand
 } from '@aws-sdk/client-cloudformation'
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
 import { mockClient } from 'aws-sdk-client-mock'
 import { FileHandle } from 'fs/promises'
 import 'aws-sdk-client-mock-jest'
+import { EventMonitorImpl } from '../src/event-streaming'
 
 jest.mock('@actions/core')
 jest.mock('fs', () => ({
@@ -83,6 +87,7 @@ const createInputs = (overrides: Partial<Inputs> = {}): Inputs => ({
   'change-set-name': '',
   'include-nested-stacks-change-set': '0',
   'deployment-mode': '',
+  'deployment-config': '',
   's3-bucket': '',
   's3-prefix': '',
   'execute-change-set-id': '',
@@ -206,6 +211,64 @@ describe('Deploy CloudFormation Stack', () => {
       1,
       'stack-id',
       'arn:aws:cloudformation:us-east-1:123456789012:stack/myteststack/466df9e0-0dff-08e3-8e2f-5088487c4896'
+    )
+  })
+
+  test('keeps previous parameter values when use-previous-parameter-values is true', async () => {
+    const inputs = createInputs({ 'use-previous-parameter-values': 'true' })
+    jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+      return inputs[name]
+    })
+    const existing = {
+      StackId: mockStackId,
+      StackName: 'MockStack',
+      StackStatus: StackStatus.UPDATE_COMPLETE,
+      CreationTime: new Date('2013-08-23T01:02:15.422Z'),
+      Parameters: [
+        { ParameterKey: 'AdminEmail', ParameterValue: 'old@example.com' },
+        { ParameterKey: 'InstanceType', ParameterValue: 't3.large' }
+      ]
+    }
+    mockCfnClient
+      .reset()
+      .on(DescribeStacksCommand)
+      .resolves({ Stacks: [existing] })
+      .on(GetTemplateSummaryCommand)
+      .resolves({
+        Parameters: [
+          { ParameterKey: 'AdminEmail' },
+          { ParameterKey: 'InstanceType' }
+        ]
+      })
+      .on(CreateChangeSetCommand)
+      .resolves({ Id: 'cs-id' })
+      .on(DescribeChangeSetCommand)
+      .resolves({ Status: ChangeSetStatus.CREATE_COMPLETE })
+      .on(ExecuteChangeSetCommand)
+      .resolves({})
+
+    await run()
+
+    expect(core.setFailed).toHaveBeenCalledTimes(0)
+    expect(mockCfnClient).toHaveReceivedCommandWith(CreateChangeSetCommand, {
+      ChangeSetType: 'UPDATE',
+      Parameters: [
+        {
+          ParameterKey: 'AdminEmail',
+          ParameterValue: 'no-reply@amazon.com'
+        },
+        { ParameterKey: 'InstanceType', UsePreviousValue: true }
+      ]
+    })
+  })
+
+  test('does not call GetTemplateSummary by default', async () => {
+    await run()
+
+    expect(core.setFailed).toHaveBeenCalledTimes(0)
+    expect(mockCfnClient).toHaveReceivedCommandTimes(
+      GetTemplateSummaryCommand,
+      0
     )
   })
 
@@ -1431,6 +1494,140 @@ describe('Deploy CloudFormation Stack', () => {
     )
   })
 
+  it('delete mode deletes the stack without reading a template', async () => {
+    const inputs = createInputs({ mode: 'delete', template: '' })
+    jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+      return inputs[name]
+    })
+    const stack = {
+      StackId: mockStackId,
+      StackName: 'MockStack',
+      CreationTime: new Date('2013-08-23T01:02:15.422Z')
+    }
+    mockCfnClient
+      .reset()
+      .on(DescribeStacksCommand)
+      .resolvesOnce({ Stacks: [{ ...stack, StackStatus: 'CREATE_COMPLETE' }] })
+      .resolves({ Stacks: [{ ...stack, StackStatus: 'DELETE_COMPLETE' }] })
+      .on(DeleteStackCommand)
+      .resolves({})
+
+    await run()
+
+    expect(core.setFailed).toHaveBeenCalledTimes(0)
+    expect(mockCfnClient).toHaveReceivedCommandTimes(DeleteStackCommand, 1)
+    expect(mockCfnClient).not.toHaveReceivedCommand(CreateChangeSetCommand)
+  })
+
+  describe('stack-policy', () => {
+    const policyJson =
+      '{"Statement":[{"Effect":"Allow","Action":"Update:*","Principal":"*","Resource":"*"}]}'
+
+    const setup = (overrides: Partial<Inputs>) => {
+      const inputs = createInputs(overrides)
+      jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+        return inputs[name]
+      })
+      const original = jest.mocked(fs.readFileSync).getMockImplementation()!
+      jest
+        .spyOn(fs, 'readFileSync')
+        .mockImplementation((pathInput, encoding) => {
+          if (pathInput == path.join(__dirname, 'policy.json')) {
+            return policyJson
+          }
+          return original(pathInput, encoding)
+        })
+      mockCfnClient
+        .reset()
+        .on(DescribeStacksCommand)
+        .resolves({
+          Stacks: [
+            {
+              StackId: mockStackId,
+              StackName: 'MockStack',
+              CreationTime: new Date('2013-08-23T01:02:15.422Z'),
+              StackStatus: 'UPDATE_COMPLETE'
+            }
+          ]
+        })
+        .on(CreateChangeSetCommand)
+        .resolves({})
+        .on(ExecuteChangeSetCommand)
+        .resolves({})
+        .on(DescribeChangeSetCommand)
+        .resolves({ Status: ChangeSetStatus.CREATE_COMPLETE })
+        .on(SetStackPolicyCommand)
+        .resolves({})
+    }
+
+    it('sets the policy from a file after execution', async () => {
+      setup({ 'stack-policy': 'policy.json' })
+      await run()
+      expect(core.setFailed).toHaveBeenCalledTimes(0)
+      expect(mockCfnClient).toHaveReceivedCommandWith(SetStackPolicyCommand, {
+        StackName: 'MockStack',
+        StackPolicyBody: policyJson
+      })
+    })
+
+    it('sets the policy from inline JSON', async () => {
+      setup({ 'stack-policy': policyJson })
+      await run()
+      expect(mockCfnClient).toHaveReceivedCommandWith(SetStackPolicyCommand, {
+        StackName: 'MockStack',
+        StackPolicyBody: policyJson
+      })
+    })
+
+    it('sets the policy from a URL', async () => {
+      setup({ 'stack-policy': 'https://s3.amazonaws.com/b/policy.json' })
+      await run()
+      expect(mockCfnClient).toHaveReceivedCommandWith(SetStackPolicyCommand, {
+        StackName: 'MockStack',
+        StackPolicyURL: 'https://s3.amazonaws.com/b/policy.json'
+      })
+    })
+
+    it('does not set the policy when the change set is not executed', async () => {
+      setup({ 'stack-policy': 'policy.json', 'no-execute-changeset': '1' })
+      await run()
+      expect(mockCfnClient).not.toHaveReceivedCommand(SetStackPolicyCommand)
+    })
+  })
+
+  it('sends no capabilities when capabilities is none', async () => {
+    const inputs = createInputs({ capabilities: 'none' })
+    jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+      return inputs[name]
+    })
+
+    mockCfnClient
+      .reset()
+      .on(DescribeStacksCommand)
+      .resolves({
+        Stacks: [
+          {
+            StackId: 'arn:aws:cloudformation:us-east-1:123456789012:stack/s/1',
+            StackName: 'MockStack',
+            CreationTime: new Date('2013-08-23T01:02:15.422Z'),
+            StackStatus: 'UPDATE_COMPLETE'
+          }
+        ]
+      })
+      .on(CreateChangeSetCommand)
+      .resolves({})
+      .on(ExecuteChangeSetCommand)
+      .resolves({})
+      .on(DescribeChangeSetCommand)
+      .resolves({ Status: ChangeSetStatus.CREATE_COMPLETE })
+
+    await run()
+    expect(core.setFailed).toHaveBeenCalledTimes(0)
+    const calls = mockCfnClient.commandCalls(CreateChangeSetCommand)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].args[0].input.Capabilities).toBeUndefined()
+  })
+
   it('create-only mode creates change set without executing', async () => {
     jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
       const inputs = createInputs({
@@ -1515,6 +1712,114 @@ describe('Deploy CloudFormation Stack', () => {
     })
     expect(mockCfnClient).not.toHaveReceivedCommand(CreateChangeSetCommand)
     expect(core.setOutput).toHaveBeenCalledWith('stack-id', mockStackId)
+  })
+
+  describe('no-wait', () => {
+    const inProgress = {
+      StackId: mockStackId,
+      StackName: 'MockStack',
+      StackStatus: StackStatus.UPDATE_IN_PROGRESS,
+      CreationTime: new Date(),
+      Outputs: [{ OutputKey: 'Url', OutputValue: 'old' }]
+    }
+    const useInputs = (overrides: Partial<Inputs>) => {
+      const inputs = createInputs({ 'no-wait': 'true', ...overrides })
+      jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+        return inputs[name]
+      })
+    }
+
+    it('executes the change set and returns without waiting', async () => {
+      useInputs({})
+      mockCfnClient
+        .reset()
+        .on(DescribeStacksCommand)
+        .resolves({ Stacks: [inProgress] })
+        .on(CreateChangeSetCommand)
+        .resolves({ Id: 'cs-id' })
+        .on(DescribeChangeSetCommand)
+        .resolves({
+          Status: ChangeSetStatus.CREATE_COMPLETE,
+          ChangeSetId: 'cs-id',
+          ChangeSetName: 'MockStack-CS',
+          Changes: [{ Type: 'Resource' }]
+        })
+        .on(ExecuteChangeSetCommand)
+        .resolves({})
+
+      await run()
+
+      expect(core.setFailed).toHaveBeenCalledTimes(0)
+      expect(mockCfnClient).toHaveReceivedCommandTimes(
+        ExecuteChangeSetCommand,
+        1
+      )
+      // Only the lookup before the change set; nothing is polled after
+      expect(mockCfnClient).toHaveReceivedCommandTimes(DescribeStacksCommand, 1)
+      expect(core.setOutput).toHaveBeenCalledWith('stack-id', mockStackId)
+      expect(core.setOutput).toHaveBeenCalledWith('change-set-id', 'cs-id')
+      expect(core.setOutput).toHaveBeenCalledWith('has-changes', 'true')
+      expect(core.setOutput).not.toHaveBeenCalledWith('Url', 'old')
+      expect(core.info).toHaveBeenCalledWith(
+        expect.stringContaining('no-wait is set')
+      )
+      expect(EventMonitorImpl).not.toHaveBeenCalled()
+    })
+
+    it('executes an existing change set without waiting', async () => {
+      useInputs({
+        mode: 'execute-only',
+        'execute-change-set-id': 'cs-arn'
+      })
+      mockCfnClient
+        .reset()
+        .on(ExecuteChangeSetCommand)
+        .resolves({})
+        .on(DescribeStacksCommand)
+        .resolves({ Stacks: [inProgress] })
+
+      await run()
+
+      expect(core.setFailed).toHaveBeenCalledTimes(0)
+      expect(mockCfnClient).toHaveReceivedCommandTimes(DescribeStacksCommand, 1)
+      expect(core.setOutput).toHaveBeenCalledWith('stack-id', mockStackId)
+      expect(core.setOutput).not.toHaveBeenCalledWith('Url', 'old')
+      expect(EventMonitorImpl).not.toHaveBeenCalled()
+    })
+
+    it('starts a delete without waiting', async () => {
+      useInputs({ mode: 'delete', template: '' })
+      mockCfnClient
+        .reset()
+        .on(DescribeStacksCommand)
+        .resolves({
+          Stacks: [{ ...inProgress, StackStatus: StackStatus.CREATE_COMPLETE }]
+        })
+        .on(DeleteStackCommand)
+        .resolves({})
+
+      await run()
+
+      expect(core.setFailed).toHaveBeenCalledTimes(0)
+      expect(mockCfnClient).toHaveReceivedCommandTimes(DeleteStackCommand, 1)
+      expect(mockCfnClient).toHaveReceivedCommandTimes(DescribeStacksCommand, 1)
+    })
+
+    it.each([
+      [{ 'no-execute-changeset': '1' }, "'no-wait' only applies"],
+      [{ mode: 'create-only' }, "'no-wait' only applies"],
+      [{ 'stack-policy': 'policy.json' }, "cannot be used with 'stack-policy'"]
+    ])('fails for conflicting inputs %o', async (overrides, message) => {
+      useInputs(overrides)
+      mockCfnClient.reset()
+
+      await run()
+
+      expect(core.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining(message)
+      )
+      expect(mockCfnClient).not.toHaveReceivedCommand(CreateChangeSetCommand)
+    })
   })
 
   it('create-only mode with empty change set', async () => {
@@ -1624,5 +1929,201 @@ describe('Deploy CloudFormation Stack', () => {
 
     expect(core.setFailed).toHaveBeenCalledTimes(0)
     expect(mockS3Client).toHaveReceivedCommandTimes(PutObjectCommand, 0)
+  })
+
+  test.each([
+    ['YAML', 'Mode: EXPRESS\nDisableRollback: false\n'],
+    ['JSON', '{"Mode":"EXPRESS","DisableRollback":false}']
+  ])('sends DeploymentConfig from %s deployment-config', async (_n, value) => {
+    const inputs = createInputs({ 'deployment-config': value })
+    jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+      return inputs[name]
+    })
+
+    await run()
+
+    expect(core.setFailed).toHaveBeenCalledTimes(0)
+    expect(
+      mockCfnClient.commandCalls(CreateChangeSetCommand)[0].args[0].input
+    ).toMatchObject({
+      DeploymentConfig: { Mode: 'EXPRESS', DisableRollback: false }
+    })
+  })
+
+  test.each(['', '   ', '{}'])(
+    'omits DeploymentConfig when deployment-config is %j',
+    async value => {
+      const inputs = createInputs({ 'deployment-config': value })
+      jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+        return inputs[name]
+      })
+
+      await run()
+
+      expect(core.setFailed).toHaveBeenCalledTimes(0)
+      const calls = mockCfnClient.commandCalls(CreateChangeSetCommand)
+      expect(calls.length).toBeGreaterThan(0)
+      expect(calls[0].args[0].input).not.toHaveProperty('DeploymentConfig')
+    }
+  )
+
+  test.each([
+    [
+      'Mode: EXPRESS\nFoo: bar',
+      "Invalid deployment-config: unknown key(s) 'Foo'"
+    ],
+    ['Mode: FAST', 'Invalid deployment-config: Mode:'],
+    ['Mode: [', 'Invalid deployment-config: not valid YAML or JSON'],
+    ['just text', 'Invalid deployment-config:'],
+    [
+      'Mode: EXPRESS',
+      'Invalid deployment-config: Mode EXPRESS disables rollback by default; set DisableRollback to true or false explicitly'
+    ],
+    ['DisableRollback: yes', 'Invalid deployment-config: DisableRollback:'],
+    [
+      '{"DisableRollback":"true"}',
+      'Invalid deployment-config: DisableRollback:'
+    ]
+  ])('fails on invalid deployment-config %j', async (value, message) => {
+    const inputs = createInputs({ 'deployment-config': value })
+    jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+      return inputs[name]
+    })
+
+    await run()
+
+    expect(core.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining(message)
+    )
+    expect(mockCfnClient).toHaveReceivedCommandTimes(CreateChangeSetCommand, 0)
+  })
+
+  test.each([
+    [
+      'Mode: EXPRESS\nDisableRollback: true',
+      { Mode: 'EXPRESS', DisableRollback: true }
+    ],
+    [
+      'Mode: STANDARD\nDisableRollback: true',
+      { Mode: 'STANDARD', DisableRollback: true }
+    ],
+    ['DisableRollback: false', { DisableRollback: false }]
+  ])('sends %j through unchanged', async (value, expected) => {
+    const inputs = createInputs({ 'deployment-config': value })
+    jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+      return inputs[name]
+    })
+
+    await run()
+
+    expect(core.setFailed).toHaveBeenCalledTimes(0)
+    expect(
+      mockCfnClient.commandCalls(CreateChangeSetCommand)[0].args[0].input
+    ).toMatchObject({ DeploymentConfig: expected })
+  })
+
+  test('fails when DisableRollback false conflicts with disable-rollback true', async () => {
+    const inputs = createInputs({
+      'deployment-config': 'Mode: EXPRESS\nDisableRollback: false',
+      'disable-rollback': 'true'
+    })
+    jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+      return inputs[name]
+    })
+
+    await run()
+
+    expect(core.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'Conflicting rollback settings: disable-rollback is true but deployment-config DisableRollback is false; remove one or make them match'
+      )
+    )
+    expect(mockCfnClient).toHaveReceivedCommandTimes(CreateChangeSetCommand, 0)
+  })
+
+  test('allows matching disable-rollback true and DisableRollback true', async () => {
+    const inputs = createInputs({
+      'deployment-config': 'DisableRollback: true',
+      'disable-rollback': 'true'
+    })
+    jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+      return inputs[name]
+    })
+
+    await run()
+
+    expect(core.setFailed).toHaveBeenCalledTimes(0)
+  })
+
+  describe('disable-rollback on ExecuteChangeSet', () => {
+    const executeInput = () =>
+      mockCfnClient.commandCalls(ExecuteChangeSetCommand)[0].args[0].input
+
+    test('create-and-execute sends DisableRollback when true', async () => {
+      const inputs = createInputs({ 'disable-rollback': 'true' })
+      jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+        return inputs[name]
+      })
+
+      await run()
+
+      expect(core.setFailed).toHaveBeenCalledTimes(0)
+      expect(executeInput()).toMatchObject({ DisableRollback: true })
+    })
+
+    test.each(['false', '0', ''])(
+      'create-and-execute omits DisableRollback when disable-rollback is %j',
+      async value => {
+        const inputs = createInputs({ 'disable-rollback': value })
+        jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+          return inputs[name]
+        })
+
+        await run()
+
+        expect(core.setFailed).toHaveBeenCalledTimes(0)
+        expect(executeInput()).not.toHaveProperty('DisableRollback')
+      }
+    )
+
+    test.each([
+      ['true', true],
+      ['false', false]
+    ])('execute-only with disable-rollback %s', async (value, expectSent) => {
+      const inputs = createInputs({
+        mode: 'execute-only',
+        'execute-change-set-id': 'test-cs-id',
+        'disable-rollback': value
+      })
+      jest.spyOn(core, 'getInput').mockImplementation((name: string) => {
+        return inputs[name]
+      })
+      mockCfnClient
+        .reset()
+        .on(ExecuteChangeSetCommand)
+        .resolves({})
+        .on(DescribeStacksCommand)
+        .resolves({
+          Stacks: [
+            {
+              StackId: mockStackId,
+              StackName: 'MockStack',
+              StackStatus: StackStatus.CREATE_COMPLETE,
+              CreationTime: new Date(),
+              Tags: [],
+              Outputs: []
+            }
+          ]
+        })
+
+      await run()
+
+      expect(core.setFailed).toHaveBeenCalledTimes(0)
+      if (expectSent) {
+        expect(executeInput()).toMatchObject({ DisableRollback: true })
+      } else {
+        expect(executeInput()).not.toHaveProperty('DisableRollback')
+      }
+    })
   })
 })

@@ -5,8 +5,8 @@
   "action_type": "node",
   "upstream": {
     "repository": "aws-actions/aws-cloudformation-github-deploy",
-    "synced_tag": "v2.2.0",
-    "synced_commit": "81e3b03d2266bcb76c4bcc37a7d71d9cb67838bb",
+    "synced_tag": "v2.5.0",
+    "synced_commit": "1d685da2b68ca2573123a1dbdf23755b7d6fc9a4",
     "archived": false
   },
   "build": {

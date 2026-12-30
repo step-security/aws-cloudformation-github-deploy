@@ -5,6 +5,7 @@ import {
   CreateChangeSetCommandInput,
   CreateStackCommandInput,
   Capability,
+  DeploymentConfig,
   CloudFormationServiceException
 } from '@aws-sdk/client-cloudformation'
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3'
@@ -16,9 +17,11 @@ import {
 import {
   deployStack,
   getStackOutputs,
+  deleteStack,
+  setStackPolicy,
   executeExistingChangeSet
 } from './deploy'
-import { isUrl, configureProxy } from './utils'
+import { isUrl, configureProxy, parseBoolean } from './utils'
 import { validateAndParseInputs } from './validation'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { EventMonitorImpl, EventMonitorConfig } from './event-streaming'
@@ -76,14 +79,15 @@ export type CreateStackInputWithName = CreateStackCommandInput & {
   StackName: string
   IncludeNestedStacksChangeSet?: boolean
   DeploymentMode?: 'REVERT_DRIFT'
+  UsePreviousTemplate?: boolean
+  UsePreviousParameterValues?: boolean
+  DeploymentConfig?: DeploymentConfig
 }
 
 export type CreateChangeSetInput = CreateChangeSetCommandInput
 export type InputNoFailOnEmptyChanges = '1' | '0'
 export type InputCapabilities =
-  | 'CAPABILITY_IAM'
-  | 'CAPABILITY_NAMED_IAM'
-  | 'CAPABILITY_AUTO_EXPAND'
+  'CAPABILITY_IAM' | 'CAPABILITY_NAMED_IAM' | 'CAPABILITY_AUTO_EXPAND'
 
 export type Inputs = {
   [key: string]: string
@@ -104,6 +108,14 @@ export async function run(): Promise<void> {
       mode: core.getInput('mode', { required: false }),
       name: core.getInput('name', { required: true }),
       template: core.getInput('template', { required: false }),
+      'stack-policy': core.getInput('stack-policy', { required: false }),
+      'use-previous-template': core.getInput('use-previous-template', {
+        required: false
+      }),
+      'use-previous-parameter-values': core.getInput(
+        'use-previous-parameter-values',
+        { required: false }
+      ),
       capabilities: core.getInput('capabilities', { required: false }),
       'parameter-overrides': core.getInput('parameter-overrides', {
         required: false
@@ -139,11 +151,15 @@ export async function run(): Promise<void> {
         { required: false }
       ),
       'deployment-mode': core.getInput('deployment-mode', { required: false }),
+      'deployment-config': core.getInput('deployment-config', {
+        required: false
+      }),
       's3-bucket': core.getInput('s3-bucket', { required: false }),
       's3-prefix': core.getInput('s3-prefix', { required: false }),
       'execute-change-set-id': core.getInput('execute-change-set-id', {
         required: false
-      })
+      }),
+      'no-wait': core.getInput('no-wait', { required: false })
     }
 
     // Validate and parse inputs
@@ -164,6 +180,18 @@ export async function run(): Promise<void> {
 
     const cfn = new CloudFormationClient({ ...clientConfiguration })
 
+    // Delete mode
+    if (inputs.mode === 'delete') {
+      const timeoutMinutes = inputs['timeout-in-minutes']
+      await deleteStack(
+        cfn,
+        inputs.name,
+        typeof timeoutMinutes === 'number' ? timeoutMinutes * 60 : undefined,
+        inputs['no-wait']
+      )
+      return
+    }
+
     // Execute existing change set mode
     if (inputs.mode === 'execute-only') {
       // Calculate maxWaitTime for execute-only mode
@@ -174,32 +202,37 @@ export async function run(): Promise<void> {
           ? timeoutMinutes * 60
           : defaultMaxWaitTime
 
-      // Start event monitoring for execute-only mode
+      const noWait = inputs['no-wait']
+
+      // Start event monitoring for execute-only mode. Not with no-wait,
+      // because the step ends right after the execution starts.
       let eventMonitor: EventMonitorImpl | undefined
-      try {
-        const eventConfig: EventMonitorConfig = {
-          stackName: inputs.name,
-          changeSetName: inputs['execute-change-set-id']!,
-          client: cfn,
-          enableColors: true,
-          pollIntervalMs: 2000,
-          maxPollIntervalMs: 30000
-        }
-        eventMonitor = new EventMonitorImpl(eventConfig)
-        eventMonitor.startMonitoring().catch(err => {
+      if (!noWait) {
+        try {
+          const eventConfig: EventMonitorConfig = {
+            stackName: inputs.name,
+            changeSetName: inputs['execute-change-set-id']!,
+            client: cfn,
+            enableColors: true,
+            pollIntervalMs: 2000,
+            maxPollIntervalMs: 30000
+          }
+          eventMonitor = new EventMonitorImpl(eventConfig)
+          eventMonitor.startMonitoring().catch(err => {
+            core.warning(
+              `Event streaming failed: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            )
+          })
+          core.debug('Event streaming started for execute-only mode')
+        } catch (error) {
           core.warning(
-            `Event streaming failed: ${
-              err instanceof Error ? err.message : String(err)
+            `Failed to start event streaming: ${
+              error instanceof Error ? error.message : String(error)
             }`
           )
-        })
-        core.debug('Event streaming started for execute-only mode')
-      } catch (error) {
-        core.warning(
-          `Failed to start event streaming: ${
-            error instanceof Error ? error.message : String(error)
-          }`
-        )
+        }
       }
 
       try {
@@ -207,11 +240,14 @@ export async function run(): Promise<void> {
           cfn,
           inputs.name,
           inputs['execute-change-set-id']!,
-          maxWaitTime
+          maxWaitTime,
+          parseBoolean(inputs['disable-rollback']),
+          noWait
         )
         core.setOutput('stack-id', stackId || 'UNKNOWN')
 
-        if (stackId) {
+        // Stack outputs are not final until the operation finishes
+        if (stackId && !noWait) {
           const outputs = await getStackOutputs(cfn, stackId)
           for (const [key, value] of outputs) {
             core.setOutput(key, value)
@@ -230,7 +266,9 @@ export async function run(): Promise<void> {
     let templateBody
     let templateUrl
 
-    if (isUrl(inputs.template!)) {
+    if (inputs['use-previous-template']) {
+      core.debug('Using the template of the existing stack')
+    } else if (isUrl(inputs.template!)) {
       core.debug('Using CloudFormation Stack from Amazon S3 Bucket')
       templateUrl = inputs.template
     } else {
@@ -277,6 +315,10 @@ export async function run(): Promise<void> {
       EnableTerminationProtection: inputs['termination-protection'],
       IncludeNestedStacksChangeSet: inputs['include-nested-stacks-change-set'],
       DeploymentMode: inputs['deployment-mode'],
+      UsePreviousTemplate: inputs['use-previous-template'] || undefined,
+      UsePreviousParameterValues:
+        inputs['use-previous-parameter-values'] || undefined,
+      DeploymentConfig: inputs['deployment-config'],
       Parameters: inputs['parameter-overrides']
     }
 
@@ -289,6 +331,7 @@ export async function run(): Promise<void> {
         : defaultMaxWaitTime
 
     const changeSetName = inputs['change-set-name'] || `${params.StackName}-CS`
+    const noWait = inputs['no-wait']
 
     // Prepare event streaming configuration (but don't start yet)
     let eventMonitor: EventMonitorImpl | undefined
@@ -329,10 +372,31 @@ export async function run(): Promise<void> {
               }`
             )
           }
-        }
+        },
+        noWait
       )
 
       core.setOutput('stack-id', result.stackId || params.StackName)
+
+      // CreateChangeSet has no stack policy field, so apply it once the stack
+      // operation has run.
+      const executed =
+        !inputs['no-execute-changeset'] && inputs.mode !== 'create-only'
+      if (inputs['stack-policy'] && executed) {
+        const policy = inputs['stack-policy']
+        if (isUrl(policy)) {
+          await setStackPolicy(cfn, params.StackName, { url: policy })
+        } else if (policy.trimStart().startsWith('{')) {
+          await setStackPolicy(cfn, params.StackName, { body: policy })
+        } else {
+          const policyPath = path.isAbsolute(policy)
+            ? policy
+            : path.join(GITHUB_WORKSPACE, policy)
+          await setStackPolicy(cfn, params.StackName, {
+            body: fs.readFileSync(policyPath, 'utf8')
+          })
+        }
+      }
 
       // Set change set outputs when not executing
       if (result.changeSetInfo) {
@@ -365,7 +429,8 @@ export async function run(): Promise<void> {
         core.setOutput('changes-markdown', markdown)
       }
 
-      if (result.stackId) {
+      // Stack outputs are not final until the operation finishes
+      if (result.stackId && !noWait) {
         const outputs = await getStackOutputs(cfn, result.stackId)
         for (const [key, value] of outputs) {
           core.setOutput(key, value)
